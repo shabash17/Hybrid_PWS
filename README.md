@@ -39,7 +39,7 @@ QRPs based on its local forwarding counts.
 ## Proxy Dictionary
 
 The simulation uses an externally supplied CSV file named
-`Proxy\_dictionary.csv` with the following three columns:
+`Proxy_dictionary.csv` with the following three columns:
 
 1. `Topic Name`
 2. `Query of topic (2-terms or 3-terms)`
