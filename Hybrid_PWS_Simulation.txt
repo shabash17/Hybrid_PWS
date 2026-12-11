@@ -1,0 +1,742 @@
+# ============================================================
+# Hybrid-PWS simulation with HARQS and CSV-based proxy dictionary
+# Google Colab / Python 3
+# ============================================================
+
+import random
+import hashlib
+import uuid
+from datetime import datetime, timezone
+from collections import Counter
+
+import pandas as pd
+
+# ------------------------------------------------------------
+# 1. Simulation parameters
+# ------------------------------------------------------------
+N_QRPS = 200
+N_QIPS = 30
+TOTAL_QUERIES = 500          # Total true queries issued by all QIPs
+GROUP_SIZE = 6              # One proxy query + five cover queries
+N_PROXY_GROUPS = 30         # Number of groups constructed from the CSV
+RANDOM_SEED = 42
+N_RETRIEVED_DOCUMENTS = 5
+VERBOSE = False             # Detailed protocol steps are printed explicitly, query by query
+
+random.seed(RANDOM_SEED)
+
+# Optional QRP departure. Set QRP_GOES_OFFLINE_AFTER = None to disable.
+QRP_GOES_OFFLINE_AFTER = None
+QRP_TO_TAKE_OFFLINE = "QRP_1"
+
+# ------------------------------------------------------------
+# 2. Load the three-column proxy dictionary CSV
+# ------------------------------------------------------------
+# In Google Colab, this opens a file-upload dialog.
+from google.colab import files
+
+print("Please upload Proxy_dictionary.csv (the three-column proxy dictionary).")
+uploaded = files.upload()
+
+if not uploaded:
+    raise FileNotFoundError("No CSV file was uploaded.")
+
+# Use the first uploaded CSV file.
+csv_filename = next(
+    (name for name in uploaded.keys() if name.lower().endswith(".csv")),
+    None
+)
+if csv_filename is None:
+    raise FileNotFoundError("The uploaded file must be a .csv file.")
+
+raw_df = pd.read_csv(csv_filename, encoding="utf-8-sig")
+
+required_columns = [
+    "Topic Name",
+    "Query of topic (2-terms or 3-terms)",
+    "Sensitive or Non-Sensitive"
+]
+missing_columns = [c for c in required_columns if c not in raw_df.columns]
+if missing_columns:
+    raise ValueError(
+        "CSV is missing required columns: "
+        + ", ".join(missing_columns)
+        + ". Please check the column headings."
+    )
+
+dictionary_df = raw_df[required_columns].copy()
+dictionary_df = dictionary_df.dropna(subset=required_columns)
+for col in required_columns:
+    dictionary_df[col] = dictionary_df[col].astype(str).str.strip()
+
+dictionary_df = dictionary_df[
+    (dictionary_df["Topic Name"] != "")
+    & (dictionary_df["Query of topic (2-terms or 3-terms)"] != "")
+    & (dictionary_df["Sensitive or Non-Sensitive"] != "")
+].copy()
+
+dictionary_df["Sensitive or Non-Sensitive"] = (
+    dictionary_df["Sensitive or Non-Sensitive"].str.strip().str.title()
+)
+
+valid_labels = {"Sensitive", "Non-Sensitive"}
+unexpected_labels = set(dictionary_df["Sensitive or Non-Sensitive"]) - valid_labels
+if unexpected_labels:
+    raise ValueError(f"Unexpected sensitivity labels: {unexpected_labels}")
+
+# Keep each query unique. If a query appears more than once, retain its first row.
+dictionary_df = dictionary_df.drop_duplicates(
+    subset=["Query of topic (2-terms or 3-terms)"]
+).reset_index(drop=True)
+
+# Validate that every query contains exactly two or three whitespace-separated terms.
+term_counts = dictionary_df["Query of topic (2-terms or 3-terms)"].str.split().str.len()
+invalid_query_rows = dictionary_df[~term_counts.isin([2, 3])]
+if not invalid_query_rows.empty:
+    raise ValueError(
+        "Every dictionary query must contain exactly two or three terms. "
+        f"Invalid rows found: {len(invalid_query_rows)}"
+    )
+
+sensitive_df = dictionary_df[
+    dictionary_df["Sensitive or Non-Sensitive"] == "Sensitive"
+].copy()
+nonsensitive_df = dictionary_df[
+    dictionary_df["Sensitive or Non-Sensitive"] == "Non-Sensitive"
+].copy()
+
+if len(sensitive_df) < N_PROXY_GROUPS:
+    raise ValueError(
+        f"Need at least {N_PROXY_GROUPS} sensitive queries to construct "
+        f"{N_PROXY_GROUPS} groups."
+    )
+if len(nonsensitive_df) < N_PROXY_GROUPS * (GROUP_SIZE - 1):
+    raise ValueError(
+        f"Need at least {N_PROXY_GROUPS * (GROUP_SIZE - 1)} non-sensitive "
+        "queries to construct the requested groups."
+    )
+
+print("\nProxy dictionary loaded:")
+print(f"  CSV file: {csv_filename}")
+print(f"  Unique topics: {dictionary_df['Topic Name'].nunique()}")
+print(f"  Unique queries: {len(dictionary_df):,}")
+print(f"  Sensitive queries: {len(sensitive_df):,}")
+print(f"  Non-sensitive queries: {len(nonsensitive_df):,}")
+print(f"  Query lengths: {sorted(term_counts.unique().tolist())} terms")
+
+# ------------------------------------------------------------
+# 3. Construct proxy groups from CSV rows
+# ------------------------------------------------------------
+# Each group contains one Sensitive query and five Non-Sensitive queries.
+# One member is randomly designated as the proxy query; the other five
+# become cover queries. Every member can be selected as a QIP's true query.
+#
+# This creates an artificial test dictionary from the CSV. It does not
+# reproduce the paper's original MaxVAR selection or original proxy mappings.
+
+def build_proxy_groups_from_csv(dataframe, group_size, number_of_groups, seed=42):
+    rng = random.Random(seed)
+    sensitive = dataframe[
+        dataframe["Sensitive or Non-Sensitive"] == "Sensitive"
+    ].to_dict("records")
+    nonsensitive = dataframe[
+        dataframe["Sensitive or Non-Sensitive"] == "Non-Sensitive"
+    ].to_dict("records")
+
+    rng.shuffle(sensitive)
+    rng.shuffle(nonsensitive)
+
+    required_non_sensitive = number_of_groups * (group_size - 1)
+    if len(sensitive) < number_of_groups or len(nonsensitive) < required_non_sensitive:
+        raise ValueError("Insufficient sensitive or non-sensitive rows for group construction.")
+
+    groups = []
+    used_queries = set()
+
+    for group_index in range(number_of_groups):
+        members = [sensitive[group_index]]
+        start = group_index * (group_size - 1)
+        members.extend(nonsensitive[start:start + group_size - 1])
+
+        # Randomize the position of the proxy query within the six-member group.
+        rng.shuffle(members)
+
+        query_texts = [row["Query of topic (2-terms or 3-terms)"] for row in members]
+        if len(set(query_texts)) != group_size:
+            raise ValueError("A duplicate query was found while constructing a proxy group.")
+        if any(q in used_queries for q in query_texts):
+            raise ValueError("A query was assigned to more than one proxy group.")
+
+        used_queries.update(query_texts)
+        groups.append(members)
+
+    return groups
+
+proxy_group_rows = build_proxy_groups_from_csv(
+    dictionary_df, GROUP_SIZE, N_PROXY_GROUPS, RANDOM_SEED
+)
+
+# Structure:
+# proxy_dictionary[proxy_query] = [proxy_query, cover_query_1, ..., cover_query_5]
+# true_query_to_proxy[any group member] = proxy_query
+proxy_dictionary = {}
+true_query_to_proxy = {}
+query_metadata = {}
+
+for rows in proxy_group_rows:
+    proxy_row = rows[0]
+    proxy_query = proxy_row["Query of topic (2-terms or 3-terms)"]
+    group_queries = [
+        row["Query of topic (2-terms or 3-terms)"] for row in rows
+    ]
+    proxy_dictionary[proxy_query] = group_queries
+
+    for row in rows:
+        query = row["Query of topic (2-terms or 3-terms)"]
+        true_query_to_proxy[query] = proxy_query
+        query_metadata[query] = {
+            "topic": row["Topic Name"],
+            "sensitivity": row["Sensitive or Non-Sensitive"]
+        }
+
+print(f"\nConstructed {len(proxy_dictionary)} proxy groups.")
+print(f"Queries assigned to groups: {len(true_query_to_proxy)}")
+print(f"Group size: {GROUP_SIZE}")
+print("Each group contains one sensitive query and five non-sensitive queries.")
+print("Sample proxy groups:")
+for sample_proxy, sample_group in list(proxy_dictionary.items())[:5]:
+    print(f"  Proxy: {sample_proxy} | Cover queries: {sample_group[1:]}")
+
+# ------------------------------------------------------------
+# 4. Utility functions
+# ------------------------------------------------------------
+def utc_timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+def stable_query_key(query):
+    return hashlib.sha256(query.encode("utf-8")).hexdigest()[:12]
+
+def log_print(message):
+    if VERBOSE:
+        print(f"[{utc_timestamp()}] {message}")
+
+# ------------------------------------------------------------
+# 5. Central server
+# ------------------------------------------------------------
+class CentralServer:
+    """Maintains peer registration, roles, sessions and QRP availability."""
+
+    def __init__(self):
+        self.peers = {}
+        self.logs = []
+
+    def register_peer(self, peer_id, role, session_id):
+        self.peers[peer_id] = {
+            "peer_id": peer_id,
+            "role": role,
+            "session_id": session_id,
+            "available": True,
+            "registered_at": utc_timestamp()
+        }
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "peer_registered",
+            "peer_id": peer_id,
+            "role": role,
+            "session_id": session_id,
+            "details": "Peer registration; no query content"
+        })
+        log_print(f"[SERVER] Registered {role} {peer_id}.")
+
+    def get_available_qrps(self, qip_id, session_id, query_id):
+        available = [
+            peer_id for peer_id, info in self.peers.items()
+            if info["role"] == "QRP" and info["available"]
+        ]
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "QRP_list_requested",
+            "peer_id": qip_id,
+            "role": "QIP",
+            "session_id": session_id,
+            "query_id": query_id,
+            "available_qrps": ",".join(available),
+            "details": "Returned active QRP identifiers; no query content"
+        })
+        log_print(
+            f"[SERVER] {qip_id} requested the active QRP list for {query_id}. "
+            f"Available QRPs: {available}"
+        )
+        return available
+
+    def set_peer_availability(self, peer_id, available):
+        if peer_id not in self.peers:
+            raise KeyError(f"Unknown peer: {peer_id}")
+        self.peers[peer_id]["available"] = available
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "peer_availability_changed",
+            "peer_id": peer_id,
+            "role": self.peers[peer_id]["role"],
+            "session_id": self.peers[peer_id]["session_id"],
+            "details": f"available={available}"
+        })
+        log_print(f"[SERVER] {peer_id} availability changed to {available}.")
+
+# ------------------------------------------------------------
+# 6. Artificial search engine
+# ------------------------------------------------------------
+class ArtificialSearchEngine:
+    """Returns reproducible artificial documents for every submitted query."""
+
+    def __init__(self, documents_per_query=5):
+        self.documents_per_query = documents_per_query
+        self.logs = []
+
+    def search(self, query, qrp_id, session_id, query_id):
+        key = stable_query_key(query)
+        documents = [
+            {
+                "document_id": f"DOC_{key}_{i}",
+                "title": f"Artificial result {i} for '{query}'",
+                "url": f"https://example.invalid/{key}/{i}"
+            }
+            for i in range(1, self.documents_per_query + 1)
+        ]
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "query_received_and_processed",
+            "query_id": query_id,
+            "session_id": session_id,
+            "sender_qrp": qrp_id,
+            "query_submitted": query,
+            "documents_returned": len(documents)
+        })
+        log_print(
+            f"[SEARCH ENGINE] Received '{query}' from {qrp_id}; "
+            f"returned {len(documents)} artificial documents."
+        )
+        return documents
+
+# ------------------------------------------------------------
+# 7. Query-Receiving Peer (QRP)
+# ------------------------------------------------------------
+class QueryReceivingPeer:
+    def __init__(self, peer_id, proxy_dictionary, search_engine):
+        self.peer_id = peer_id
+        self.proxy_dictionary = proxy_dictionary
+        self.search_engine = search_engine
+        self.logs = []
+
+    def receive_and_process(self, proxy_query, qip_id, session_id, query_id):
+        if proxy_query not in self.proxy_dictionary:
+            raise KeyError(f"Unknown proxy query: {proxy_query}")
+
+        log_print(
+            f"[{self.peer_id}] Received proxy query '{proxy_query}' "
+            f"from {qip_id} ({query_id})."
+        )
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "proxy_query_received",
+            "query_id": query_id,
+            "qip_id": qip_id,
+            "peer_id": self.peer_id,
+            "session_id": session_id,
+            "query": proxy_query
+        })
+
+        group_queries = self.proxy_dictionary[proxy_query]
+        cover_queries = group_queries[1:]
+
+        print(f"(5) {self.peer_id} retrieved {len(cover_queries)} cover queries for proxy query '{proxy_query}':")
+        for cover_index, cover_query in enumerate(cover_queries, start=1):
+            print(f"      Cover {cover_index}: '{cover_query}'")
+        log_print(
+            f"[{self.peer_id}] Generated/retrieved {len(cover_queries)} cover queries: "
+            + "; ".join(cover_queries)
+        )
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "proxy_group_expanded",
+            "query_id": query_id,
+            "qip_id": qip_id,
+            "peer_id": self.peer_id,
+            "session_id": session_id,
+            "proxy_query": proxy_query,
+            "group_queries": " | ".join(group_queries),
+            "number_of_group_queries": len(group_queries)
+        })
+
+        group_results = {}
+        print(f"(6) {self.peer_id} issued {len(group_queries)} queries to the search engine (1 proxy + {len(cover_queries)} cover):")
+        for engine_query in group_queries:
+            print(f"      -> '{engine_query}'")
+        log_print(
+            f"[{self.peer_id}] Submitting the proxy query and {len(cover_queries)} "
+            "cover queries to the search engine."
+        )
+        for group_query in group_queries:
+            group_results[group_query] = self.search_engine.search(
+                query=group_query,
+                qrp_id=self.peer_id,
+                session_id=session_id,
+                query_id=query_id
+            )
+
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "results_received_from_search_engine",
+            "query_id": query_id,
+            "qip_id": qip_id,
+            "peer_id": self.peer_id,
+            "session_id": session_id,
+            "number_of_query_result_sets": len(group_results)
+        })
+
+        total_documents = sum(len(docs) for docs in group_results.values())
+        print(f"(7) {self.peer_id} got results back from the search engine: {len(group_results)} result sets, {total_documents} documents in total.")
+        for returned_query, docs in group_results.items():
+            print(f"      Results for '{returned_query}': {len(docs)} documents")
+        print(f"    {self.peer_id} forwards the result sets to QIP {qip_id}.")
+        log_print(
+            f"[{self.peer_id}] Received {len(group_results)} result sets "
+            f"from the search engine; forwarding them to {qip_id}."
+        )
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "results_forwarded_to_qip",
+            "query_id": query_id,
+            "qip_id": qip_id,
+            "peer_id": self.peer_id,
+            "session_id": session_id,
+            "proxy_query": proxy_query
+        })
+        return group_results
+
+# ------------------------------------------------------------
+# 8. Query-Issuing Peer (QIP) with HARQS
+# ------------------------------------------------------------
+class QueryIssuingPeer:
+    def __init__(self, peer_id, session_id, central_server, qrps,
+                 true_query_to_proxy, search_engine):
+        self.peer_id = peer_id
+        self.session_id = session_id
+        self.central_server = central_server
+        self.qrps = qrps
+        self.true_query_to_proxy = true_query_to_proxy
+        self.search_engine = search_engine
+        self.forwarding_history = set()
+        self.qrp_forwarding_counts = Counter()
+        self.logs = []
+
+    def select_qrp_harqs(self, query_id):
+        available_qrps = self.central_server.get_available_qrps(
+            qip_id=self.peer_id,
+            session_id=self.session_id,
+            query_id=query_id
+        )
+        if not available_qrps:
+            raise RuntimeError("No available QRPs; query cannot be forwarded.")
+
+        print(f"(3) Available QRPs: {len(available_qrps)} -> {', '.join(available_qrps)}")
+
+        candidates = [
+            qrp_id for qrp_id in available_qrps
+            if qrp_id not in self.forwarding_history
+        ]
+
+        if candidates:
+            selected_id = random.choice(candidates)
+            selection_case = "random_unused_qrp"
+        else:
+            min_count = min(self.qrp_forwarding_counts[q] for q in available_qrps)
+            least_used = [
+                q for q in available_qrps
+                if self.qrp_forwarding_counts[q] == min_count
+            ]
+            selected_id = random.choice(least_used)
+            selection_case = "least_used_qrp_reuse"
+
+        self.forwarding_history.add(selected_id)
+        self.qrp_forwarding_counts[selected_id] += 1
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "HARQS_qrp_selected",
+            "query_id": query_id,
+            "qip_id": self.peer_id,
+            "session_id": self.session_id,
+            "selected_qrp": selected_id,
+            "selection_case": selection_case,
+            "available_qrps": ",".join(available_qrps),
+            "candidate_qrps": ",".join(candidates)
+        })
+        print(f"(4) HARQS selected QRP: {selected_id} ({selection_case}).")
+        log_print(
+            f"[{self.peer_id}] HARQS selected {selected_id} "
+            f"({selection_case}) for {query_id}."
+        )
+        return self.qrps[selected_id]
+
+    def issue_true_query(self, true_query, query_id):
+        issued_at = utc_timestamp()
+        metadata = query_metadata[true_query]
+        print("\n" + "=" * 88)
+        print(f"PROCESSING {query_id}")
+        print("=" * 88)
+        print(f"(1) QIP {self.peer_id} issued the true query: '{true_query}'")
+        print(f"    Topic: {metadata['topic']} | Sensitivity: {metadata['sensitivity']}")
+        log_print(
+            f"\n[QIP {self.peer_id}] ISSUING {query_id}: '{true_query}' "
+            f"(Topic: {metadata['topic']}; {metadata['sensitivity']})."
+        )
+        self.logs.append({
+            "timestamp": issued_at,
+            "event": "true_query_issued",
+            "query_id": query_id,
+            "qip_id": self.peer_id,
+            "session_id": self.session_id,
+            "true_query": true_query,
+            "topic": metadata["topic"],
+            "sensitivity": metadata["sensitivity"]
+        })
+
+        if true_query not in self.true_query_to_proxy:
+            log_print(f"[{self.peer_id}] Query is not in the constructed proxy groups.")
+            return {
+                "query_id": query_id, "qip_id": self.peer_id,
+                "session_id": self.session_id, "true_query": true_query,
+                "proxy_query": None, "selected_qrp": None, "results": []
+            }
+
+        proxy_query = self.true_query_to_proxy[true_query]
+        print(f"(2) QIP {self.peer_id} converted the true query to proxy query: '{proxy_query}'")
+        log_print(
+            f"[{self.peer_id}] Transformed true query '{true_query}' "
+            f"to proxy query '{proxy_query}'."
+        )
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "true_query_transformed",
+            "query_id": query_id,
+            "qip_id": self.peer_id,
+            "session_id": self.session_id,
+            "true_query": true_query,
+            "proxy_query": proxy_query
+        })
+
+        selected_qrp = self.select_qrp_harqs(query_id)
+        print(f"    QIP {self.peer_id} forwards proxy query '{proxy_query}' to {selected_qrp.peer_id}.")
+        log_print(
+            f"[{self.peer_id}] Forwarding proxy query '{proxy_query}' "
+            f"to {selected_qrp.peer_id}."
+        )
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "proxy_query_forwarded_to_qrp",
+            "query_id": query_id,
+            "qip_id": self.peer_id,
+            "session_id": self.session_id,
+            "proxy_query": proxy_query,
+            "selected_qrp": selected_qrp.peer_id
+        })
+
+        group_results = selected_qrp.receive_and_process(
+            proxy_query=proxy_query,
+            qip_id=self.peer_id,
+            session_id=self.session_id,
+            query_id=query_id
+        )
+
+        true_query_results = group_results.get(true_query, [])
+        print(f"(8) QIP {self.peer_id} received results from {selected_qrp.peer_id}.")
+        print(f"    Extracted {len(true_query_results)} results for original query '{true_query}':")
+        for doc in true_query_results:
+            print(f"      - {doc['title']} | {doc['url']}")
+
+        self.logs.append({
+            "timestamp": utc_timestamp(),
+            "event": "true_query_results_extracted",
+            "query_id": query_id,
+            "qip_id": self.peer_id,
+            "session_id": self.session_id,
+            "true_query": true_query,
+            "selected_qrp": selected_qrp.peer_id,
+            "documents_retained": len(true_query_results)
+        })
+        log_print(
+            f"[{self.peer_id}] COMPLETED {query_id}: retained "
+            f"{len(true_query_results)} documents for '{true_query}'.\n"
+        )
+
+        return {
+            "query_id": query_id,
+            "qip_id": self.peer_id,
+            "session_id": self.session_id,
+            "true_query": true_query,
+            "proxy_query": proxy_query,
+            "selected_qrp": selected_qrp.peer_id,
+            "results": true_query_results
+        }
+
+# ------------------------------------------------------------
+# 9. Initialize the simulated network
+# ------------------------------------------------------------
+central_server = CentralServer()
+search_engine = ArtificialSearchEngine(N_RETRIEVED_DOCUMENTS)
+
+qips = {}
+for i in range(1, N_QIPS + 1):
+    qip_id = f"QIP_{i}"
+    session_id = f"SESSION_{qip_id}_{uuid.uuid4().hex[:8]}"
+    central_server.register_peer(qip_id, "QIP", session_id)
+    qips[qip_id] = {"session_id": session_id}
+
+qrps = {}
+qrp_session_id = f"QRP_NETWORK_{uuid.uuid4().hex[:8]}"
+for i in range(1, N_QRPS + 1):
+    qrp_id = f"QRP_{i}"
+    central_server.register_peer(qrp_id, "QRP", qrp_session_id)
+    qrps[qrp_id] = QueryReceivingPeer(
+        peer_id=qrp_id,
+        proxy_dictionary=proxy_dictionary,
+        search_engine=search_engine
+    )
+
+qip_objects = {}
+for qip_id, info in qips.items():
+    qip_objects[qip_id] = QueryIssuingPeer(
+        peer_id=qip_id,
+        session_id=info["session_id"],
+        central_server=central_server,
+        qrps=qrps,
+        true_query_to_proxy=true_query_to_proxy,
+        search_engine=search_engine
+    )
+
+print(f"\nNetwork initialized: {N_QIPS} QIPs and {N_QRPS} QRPs.")
+
+# ------------------------------------------------------------
+# 10. Run TOTAL_QUERIES true queries
+# ------------------------------------------------------------
+true_query_pool = list(true_query_to_proxy.keys())
+simulation_results = []
+
+for query_number in range(1, TOTAL_QUERIES + 1):
+    qip_id = random.choice(list(qip_objects.keys()))
+    qip = qip_objects[qip_id]
+    query_id = f"QUERY_{query_number:07d}"
+    true_query = random.choice(true_query_pool)
+
+    if (
+        QRP_GOES_OFFLINE_AFTER is not None
+        and query_number == QRP_GOES_OFFLINE_AFTER
+        and QRP_TO_TAKE_OFFLINE in central_server.peers
+    ):
+        central_server.set_peer_availability(QRP_TO_TAKE_OFFLINE, False)
+
+    result = qip.issue_true_query(true_query, query_id)
+    simulation_results.append({
+        "query_id": result["query_id"],
+        "timestamp_recorded": utc_timestamp(),
+        "qip_id": result["qip_id"],
+        "session_id": result["session_id"],
+        "true_query": result["true_query"],
+        "proxy_query": result["proxy_query"],
+        "selected_qrp": result["selected_qrp"],
+        "documents_returned_to_qip": len(result["results"])
+    })
+
+results_df = pd.DataFrame(simulation_results)
+print(f"\nSimulation complete: {len(results_df)} true queries issued.")
+print(results_df.head(10).to_string(index=False))
+
+# ------------------------------------------------------------
+# 11. Collect and display protocol logs
+# ------------------------------------------------------------
+server_logs_df = pd.DataFrame(central_server.logs)
+
+qip_log_rows = []
+for qip in qip_objects.values():
+    qip_log_rows.extend(qip.logs)
+qip_logs_df = pd.DataFrame(qip_log_rows)
+
+qrp_log_rows = []
+for qrp in qrps.values():
+    qrp_log_rows.extend(qrp.logs)
+qrp_logs_df = pd.DataFrame(qrp_log_rows)
+
+search_engine_logs_df = pd.DataFrame(search_engine.logs)
+
+print("\nCentral server log:")
+print(server_logs_df.head(10).to_string(index=False))
+print("\nQIP peer log:")
+print(qip_logs_df.head(15).to_string(index=False))
+print("\nQRP peer log:")
+print(qrp_logs_df.head(15).to_string(index=False))
+print("\nSearch engine log:")
+print(search_engine_logs_df.head(15).to_string(index=False))
+
+# ------------------------------------------------------------
+# 12. HARQS forwarding analysis
+# ------------------------------------------------------------
+forwarding_matrix = (
+    results_df.dropna(subset=["selected_qrp"])
+    .groupby(["qip_id", "selected_qrp"])
+    .size()
+    .unstack(fill_value=0)
+    .reindex(index=list(qip_objects.keys()), columns=list(qrps.keys()), fill_value=0)
+)
+
+qrp_load_df = (
+    results_df.dropna(subset=["selected_qrp"])
+    .groupby("selected_qrp")
+    .size()
+    .reindex(list(qrps.keys()), fill_value=0)
+    .rename("proxy_queries_received")
+    .rename_axis("qrp_id")
+    .reset_index()
+)
+
+def gini_coefficient(values):
+    values = [float(v) for v in values]
+    if not values or sum(values) == 0:
+        return 0.0
+    if min(values) < 0:
+        raise ValueError("Gini requires non-negative values.")
+    x = sorted(values)
+    n = len(x)
+    return (2 * sum((i + 1) * v for i, v in enumerate(x))) / (n * sum(x)) - (n + 1) / n
+
+loads = qrp_load_df["proxy_queries_received"].tolist()
+print("\nQIP-to-QRP forwarding matrix:")
+print(forwarding_matrix.to_string())
+print("\nTotal forwarding load per QRP:")
+print(qrp_load_df.to_string(index=False))
+print("Minimum load:", min(loads) if loads else 0)
+print("Maximum load:", max(loads) if loads else 0)
+print("Mean load:", sum(loads) / len(loads) if loads else 0)
+print("Gini coefficient:", round(gini_coefficient(loads), 4))
+
+# No graph is generated; HARQS load statistics are printed as text only.
+
+# ------------------------------------------------------------
+# 13. Export logs and simulation results
+# ------------------------------------------------------------
+server_logs_df.to_csv("central_server_logs.csv", index=False)
+qip_logs_df.to_csv("qip_peer_logs.csv", index=False)
+qrp_logs_df.to_csv("qrp_peer_logs.csv", index=False)
+search_engine_logs_df.to_csv("search_engine_logs.csv", index=False)
+results_df.to_csv("simulation_results.csv", index=False)
+forwarding_matrix.to_csv("qip_qrp_forwarding_matrix.csv")
+
+print("\nCSV log files saved in the Colab working directory:")
+for filename in [
+    "central_server_logs.csv",
+    "qip_peer_logs.csv",
+    "qrp_peer_logs.csv",
+    "search_engine_logs.csv",
+    "simulation_results.csv",
+    "qip_qrp_forwarding_matrix.csv"
+]:
+    print(" -", filename)
