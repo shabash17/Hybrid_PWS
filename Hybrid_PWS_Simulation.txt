@@ -1,6 +1,5 @@
 # ============================================================
 # Hybrid-PWS simulation with HARQS and CSV-based proxy dictionary
-# Google Colab / Python 3
 # ============================================================
 
 import random
