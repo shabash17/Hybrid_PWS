@@ -67,26 +67,26 @@ Parameter                                Default value Description
 
 \---
 
-`N\_QRPS`                                           200 Number of
+`N_QRPS`                                           200 Number of
 Query-Receiving Peers
 
-`N\_QIPS`                                            30 Number of
+`N_QIPS`                                            30 Number of
 Query-Issuing Peers
 
-`TOTAL\_QUERIES`                                    500 Total true queries
+`TOTAL_QUERIES`                                    500 Total true queries
 issued by all QIPs
 
-`GROUP\_SIZE`                                         6 One proxy query and
+`GROUP_SIZE`                                         6 One proxy query and
 five cover queries
 
-`N\_PROXY\_GROUPS`                                    30 Number of proxy
+`N_PROXY_GROUPS`                                    30 Number of proxy
 groups constructed
 from the CSV
 
-`RANDOM\_SEED`                                       42 Random seed for
+`RANDOM_SEED`                                       42 Random seed for
 reproducibility
 
-`N\_RETRIEVED\_DOCUMENTS`                             Retrieves N documents
+`N_RETRIEVED_DOCUMENTS`                             Retrieves N documents
 returned per
 submitted query
 ---
@@ -106,14 +106,14 @@ pip install pandas
 
 The simulation is designed to run in Google Colab. Upload the Python
 notebook or execute the Python script in a Colab environment, and
-provide the `Proxy\_dictionary.csv` file when prompted.
+provide the `Proxy_dictionary.csv` file when prompted.
 
 ### Execution
 
 Run the notebook cells or execute the Python script:
 
 ``` bash
-python Hybrid\_PWS\_HARQS\_CSV\_Dictionary.py
+python Hybrid_PWS_HARQS_CSV_Dictionary.py
 ```
 
 The implementation automatically:
@@ -156,24 +156,24 @@ File                                Description
 
 \---
 
-`central\_server\_logs.csv`           Peer registration, QRP availability
+`central_server_logs.csv`           Peer registration, QRP availability
 requests, and availability changes
 
-`qip\_peer\_logs.csv`                 True-query issuance, proxy-query
+`qip_peer_logs.csv`                 True-query issuance, proxy-query
 transformation, QRP selection, and
 result extraction
 
-`qrp\_peer\_logs.csv`                 Proxy-query reception, cover-query
+`qrp_peer_logs.csv`                 Proxy-query reception, cover-query
 retrieval, and result forwarding
 
-`search\_engine\_logs.csv`            Queries submitted to the artificial
+`search_engine_logs.csv`            Queries submitted to the artificial
 search engine and returned document
 counts
 
-`simulation\_results.csv`            Summary of individual query
+`simulation_results.csv`            Summary of individual query
 executions and selected QRPs
 
-`qip\_qrp\_forwarding\_matrix.csv`     Number of queries forwarded by each
+`qip_qrp_forwarding_matrix.csv`     Number of queries forwarded by each
 QIP to each QRP
 ---
 
